@@ -641,6 +641,31 @@ fn import_syncthing_xml_decodes_escaped_characters() {
     );
 }
 
+#[test]
+fn import_syncthing_xml_keeps_tabs_and_cdata_and_rejects_unknown_entities() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml_path = dir.path().join("config.xml");
+    let import = |xml: &str| {
+        fs::write(&xml_path, xml).unwrap();
+        import_syncthing_xml(&xml_path, Some("laptop".into()))
+    };
+
+    let cfg = import(
+        "<configuration><folder id=\"t\" path=\"/srv/Team\tDocs\"></folder>\
+         <device id=\"AAAAAAA\"><address>tcp:<![CDATA[//]]>192.0.2.10:22000</address></device>\
+         </configuration>",
+    )
+    .unwrap();
+    assert_eq!(cfg.folders[0].path, Path::new("/srv/Team\tDocs"));
+    assert_eq!(cfg.peers[0].address.as_deref(), Some("192.0.2.10:22000"));
+
+    assert!(import("<configuration><folder id=\"t\" path=\"/a&nope;b\"></folder></configuration>").is_err());
+    assert!(
+        import("<configuration><folder id=\"t\"><markerName>a&nope;b</markerName></folder></configuration>")
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn conflict_delete_vs_modify_preserves_live_file() {
     let dir_a = tempfile::tempdir().unwrap();

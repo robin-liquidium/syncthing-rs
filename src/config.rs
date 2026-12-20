@@ -1,10 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::escape::{resolve_predefined_entity, unescape};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesRef, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -229,10 +229,9 @@ fn xml_err(e: impl std::fmt::Display) -> ConfigError {
     ConfigError::Xml(e.to_string())
 }
 
+/// Decode references but keep literal tabs, like Syncthing's own parser does.
 fn attr_value(attr: &Attribute<'_>) -> Result<String, ConfigError> {
-    attr.normalized_value(XmlVersion::Implicit1_0)
-        .map(|v| v.into_owned())
-        .map_err(xml_err)
+    unescape(&attr.value).map(|v| v.into_owned()).map_err(xml_err)
 }
 
 /// Append the character behind a reference such as `&amp;` or `&#39;`.
@@ -382,6 +381,7 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                 }
             }
             Ok(Event::Text(t)) => cur_text.push_str(&t.xml10_content()),
+            Ok(Event::CData(t)) => cur_text.push_str(&t.xml10_content()),
             Ok(Event::GeneralRef(r)) => push_reference(&mut cur_text, &r)?,
             Ok(Event::End(e)) => {
                 let val = cur_text.trim().to_string();
