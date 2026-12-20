@@ -72,9 +72,13 @@ pub fn check_marker(folder: &FolderConfig) -> Result<(), ScanError> {
 /// peers would then delete those files too.
 pub fn check_root(db: &StateDb, folder: &FolderConfig) -> Result<(), ScanError> {
     if let Some(root) = compare_root(folder, db.get_folder_root(&folder.id)?)? {
-        db.set_folder_root(&folder.id, root.as_os_str().as_bytes())?;
+        record_root(db, folder, &root)?;
     }
     Ok(())
+}
+
+pub fn record_root(db: &StateDb, folder: &FolderConfig, root: &Path) -> Result<(), DbError> {
+    db.set_folder_root(&folder.id, root.as_os_str().as_bytes())
 }
 
 /// Like `check_root`, without touching the database. Returns the directory if none was recorded.
@@ -82,16 +86,21 @@ pub fn compare_root(
     folder: &FolderConfig,
     recorded: Option<Vec<u8>>,
 ) -> Result<Option<PathBuf>, ScanError> {
-    check_marker(folder)?;
-    let root = fs::canonicalize(crate::config::expand_tilde(&folder.path))?;
-    match recorded {
-        None => Ok(Some(root)),
-        Some(old) if old == root.as_os_str().as_bytes() => Ok(None),
-        Some(old) => Err(ScanError::PathChanged {
-            old: String::from_utf8_lossy(&old).into_owned(),
+    // Compare first: a changed path must be reported even if the new directory has no marker yet.
+    if let Some(old) = &recorded
+        && let Ok(root) = fs::canonicalize(crate::config::expand_tilde(&folder.path))
+        && old.as_slice() != root.as_os_str().as_bytes()
+    {
+        return Err(ScanError::PathChanged {
+            old: String::from_utf8_lossy(old).into_owned(),
             new: root.display().to_string(),
-        }),
+        });
     }
+    check_marker(folder)?;
+    if recorded.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(fs::canonicalize(crate::config::expand_tilde(&folder.path))?))
 }
 
 /// Normalize a folder-relative path into POSIX UTF-8 (NFC if `auto_normalize`).

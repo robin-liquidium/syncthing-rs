@@ -30,7 +30,7 @@ use crate::identity::{DeviceId, Identity};
 use crate::ignore::IgnoreMatcher;
 use crate::protocol::{read_frame, write_frame, FolderHello, WireMsg, PROTOCOL_VERSION};
 use crate::scanner::{
-    check_root, compare_root, normalize_rel_path, scan_folder, scan_paths, ScanError,
+    check_root, compare_root, normalize_rel_path, record_root, scan_folder, scan_paths, ScanError,
 };
 use crate::versioning::{self, ensure_no_symlink_ancestors};
 use crate::watcher::{FolderWatcher, WatchBatch};
@@ -1239,7 +1239,14 @@ impl SyncEngine {
             return;
         }
         let recorded = self.db.lock().unwrap().get_folder_root(&folder_id);
-        if let Err(e) = recorded.map_err(ScanError::from).and_then(|r| compare_root(&fr.cfg, r)) {
+        let root_check = recorded
+            .map_err(ScanError::from)
+            .and_then(|r| compare_root(&fr.cfg, r))
+            .and_then(|new_root| match new_root {
+                Some(root) => Ok(record_root(&self.db.lock().unwrap(), &fr.cfg, &root)?),
+                None => Ok(()),
+            });
+        if let Err(e) = root_check {
             log_error!("refusing pull folder={folder_id}: {e}");
             *fr.last_error.lock().unwrap() = Some(e.to_string());
             *fr.state.lock().unwrap() = "error".to_string();

@@ -1023,12 +1023,21 @@ async fn changed_folder_path_stops_sync_and_new_id_merges() {
     let _ = a.shutdown_tx.send(true);
     settle().await;
     let new_root = a._dir.path().join("elsewhere");
-    fs::create_dir_all(new_root.join(".stfolder")).unwrap();
+    fs::create_dir_all(&new_root).unwrap();
     fs::write(new_root.join("same.txt"), "same").unwrap();
     fs::write(new_root.join("from_a.txt"), "older copy").unwrap();
     set_mtime_secs(&new_root.join("from_a.txt"), 1_700_000_000);
     let mut cfg_a = a.engine.config.clone();
     cfg_a.folders[0].path = new_root.clone();
+
+    // The path change is caught with or without a marker in the new directory.
+    let (eng, stop, _) = start(cfg_a.clone(), &a.state_dir).await;
+    let st = eng.status();
+    assert!(st.folders[0].paused);
+    assert!(st.folders[0].last_error.as_deref().unwrap().contains("folder path changed"));
+    let _ = stop.send(true);
+    settle().await;
+    fs::create_dir(new_root.join(".stfolder")).unwrap();
 
     let (eng, stop, _) = start(cfg_a.clone(), &a.state_dir).await;
     wait_until(Duration::from_secs(5), || eng.status().peers.iter().any(|p| p.connected)).await;
