@@ -283,11 +283,15 @@ async fn identical_files_on_initial_migration_produce_zero_conflicts() {
             fs::create_dir_all(fa.join("docs")).unwrap();
             fs::write(fa.join("docs/same.md"), "exact same content").unwrap();
             set_mtime_secs(&fa.join("docs/same.md"), 1_760_000_100);
+            fs::write(fa.join("docs/same2.md"), "identical content two\n").unwrap();
+            set_mtime_secs(&fa.join("docs/same2.md"), 1_760_000_100);
         },
         |fb| {
             fs::create_dir_all(fb.join("docs")).unwrap();
             fs::write(fb.join("docs/same.md"), "exact same content").unwrap();
             set_mtime_secs(&fb.join("docs/same.md"), 1_760_000_100);
+            fs::write(fb.join("docs/same2.md"), "identical content two\n").unwrap();
+            set_mtime_secs(&fb.join("docs/same2.md"), 1_760_000_100);
         },
     )
     .await;
@@ -296,12 +300,45 @@ async fn identical_files_on_initial_migration_produce_zero_conflicts() {
         a.engine.status().peers.iter().any(|p| p.connected)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     assert!(a.engine.list_conflicts(None).is_empty());
     assert!(b.engine.list_conflicts(None).is_empty());
     assert!(!a.folder_dir.join(".stversions").exists());
     assert!(!b.folder_dir.join(".stversions").exists());
+
+    // Regression: after initial migration merges clocks on identical files, a subsequent edit
+    // by B on `docs/same.md` MUST NOT create a spurious conflict on A (and vice versa).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fs::write(b.folder_dir.join("docs/same.md"), "edited on B after migration\n").unwrap();
+    b.engine.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(a.folder_dir.join("docs/same.md")).ok().as_deref()
+            == Some("edited on B after migration\n")
+    })
+    .await;
+    assert!(
+        a.engine.list_conflicts(None).is_empty(),
+        "spurious conflict on A after B edited migrated file: {:?}",
+        a.engine.list_conflicts(None)
+    );
+    assert!(
+        b.engine.list_conflicts(None).is_empty(),
+        "spurious conflict on B after B edited migrated file: {:?}",
+        b.engine.list_conflicts(None)
+    );
+
+    // Reverse direction: A edits `docs/same2.md` -> B must receive it cleanly with zero conflicts.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fs::write(a.folder_dir.join("docs/same2.md"), "edited on A after migration\n").unwrap();
+    a.engine.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(b.folder_dir.join("docs/same2.md")).ok().as_deref()
+            == Some("edited on A after migration\n")
+    })
+    .await;
+    assert!(a.engine.list_conflicts(None).is_empty());
+    assert!(b.engine.list_conflicts(None).is_empty());
 
     a.shutdown();
     b.shutdown();

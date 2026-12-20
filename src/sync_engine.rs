@@ -1307,6 +1307,7 @@ impl SyncEngine {
         let mut local_winners_to_push: Vec<FileEntry> = Vec::new();
         let mut conflicts_created: Vec<String> = Vec::new();
         let mut pulled_any_for_other_peers = false;
+        let mut merged_any_clocks = false;
 
         let ordered = del_files_first
             .into_iter()
@@ -1347,23 +1348,84 @@ impl SyncEngine {
             let mut merged_clock: Option<VersionVector> = None;
 
             if let Some(local) = &local_opt {
+                let identical = (local.deleted && remote.deleted)
+                    || (!local.deleted
+                        && !remote.deleted
+                        && local.kind == remote.kind
+                        && match local.kind {
+                            EntryKind::Dir => true,
+                            EntryKind::Symlink => local.symlink_target == remote.symlink_target,
+                            EntryKind::File => local.size == remote.size && local.hash == remote.hash,
+                        });
                 match local.clock.compare(&remote.clock) {
                     ClockOrder::Equal => continue,
                     ClockOrder::Greater => {
                         local_winners_to_push.push(local.clone());
                         continue;
                     }
-                    ClockOrder::Less => {}
-                    ClockOrder::Concurrent => {
-                        let identical = (local.deleted && remote.deleted)
-                            || (!local.deleted
+                    ClockOrder::Less => {
+                        // Zero-IO fast path when the peer strictly dominates our clock (e.g.
+                        // after an initial-migration identical-content clock merge) and our
+                        // on-disk content already matches: adopt the peer's clock directly with
+                        // `origin_peer = peer_u64` (no temp file, no block copy, no echo).
+                        let on_disk_matches = if !identical {
+                            false
+                        } else if remote.deleted {
+                            !path_exists_exact_case(&fr.root, &norm_path)
+                        } else {
+                            let target = fr.root.join(&norm_path);
+                            match remote.kind {
+                                EntryKind::Dir => {
+                                    path_exists_exact_case(&fr.root, &norm_path)
+                                        && fs::symlink_metadata(&target)
+                                            .is_ok_and(|m| m.file_type().is_dir())
+                                }
+                                EntryKind::Symlink => {
+                                    path_exists_exact_case(&fr.root, &norm_path)
+                                        && fs::read_link(&target).ok().map(|p| {
+                                            p.to_string_lossy().into_owned()
+                                        }) == remote.symlink_target
+                                }
+                                EntryKind::File => {
+                                    path_exists_exact_case(&fr.root, &norm_path)
+                                        && fs::symlink_metadata(&target).is_ok_and(|m| {
+                                            m.is_file()
+                                                && !local_file_changed_since_index(&m, Some(local))
+                                        })
+                                }
+                            }
+                        };
+                        if on_disk_matches {
+                            let mut updated = remote.clone();
+                            updated.path = norm_path.clone();
+                            if !fr.cfg.ignore_perms
                                 && !remote.deleted
-                                && local.kind == remote.kind
-                                && match local.kind {
-                                    EntryKind::Dir => true,
-                                    EntryKind::Symlink => local.symlink_target == remote.symlink_target,
-                                    EntryKind::File => local.size == remote.size && local.hash == remote.hash,
-                                });
+                                && remote.kind != EntryKind::Symlink
+                                && local.mode != remote.mode
+                                && remote.mode != 0
+                            {
+                                let safe_mode = sanitize_remote_mode(remote.mode, remote.kind);
+                                let target = fr.root.join(&norm_path);
+                                if fs::symlink_metadata(&target)
+                                    .is_ok_and(|m| !m.file_type().is_symlink())
+                                {
+                                    updated.mode = safe_mode;
+                                    let _ = fs::set_permissions(
+                                        &target,
+                                        fs::Permissions::from_mode(safe_mode),
+                                    );
+                                }
+                            }
+                            let db = self.db.lock().unwrap();
+                            if let Ok(seq) = db.next_seq_only(&folder_id) {
+                                updated.local_seq = seq;
+                                let _ = db.upsert_entry_with_origin(&folder_id, &updated, peer_u64);
+                                pulled_any_for_other_peers = true;
+                                continue;
+                            }
+                        }
+                    }
+                    ClockOrder::Concurrent => {
                         if identical {
                             let merged = local.clock.merge(&remote.clock);
                             let mut updated = local.clone();
@@ -1405,8 +1467,16 @@ impl SyncEngine {
                                     }
                                 }
                             }
+                            // The merged clock `{local, remote}` is strictly greater than `remote.clock`.
+                            // Store with a fresh `local_seq` and `origin_peer = 0` so `peer_u64` learns
+                            // the merged clock; otherwise a subsequent edit on `peer_u64` would still
+                            // lack our clock component and trigger a spurious conflict!
                             let db = self.db.lock().unwrap();
-                            let _ = db.upsert_entry_with_origin(&folder_id, &updated, peer_u64);
+                            if let Ok(seq) = db.next_seq_only(&folder_id) {
+                                updated.local_seq = seq;
+                                let _ = db.upsert_entry_with_origin(&folder_id, &updated, 0);
+                                merged_any_clocks = true;
+                            }
                             continue;
                         }
 
@@ -1511,19 +1581,50 @@ impl SyncEngine {
                 .flatten()
                 .map(|m| m.epoch)
                 .unwrap_or(0);
-            let _ = peer
-                .tx
-                .send(Outbound {
-                    msg: WireMsg::IndexBatch {
-                        folder_id: folder_id.clone(),
-                        epoch: local_epoch,
-                        entries: local_winners_to_push,
-                        max_seq: 0,
-                        is_full: false,
-                    },
-                    compress: self.config.options.compression,
-                })
-                .await;
+            let mut chunk: Vec<FileEntry> = Vec::new();
+            let mut chunk_bytes: usize = 0;
+            for entry in local_winners_to_push {
+                let est = 128
+                    + entry.path.len()
+                    + entry.blocks.len() * 32
+                    + entry.clock.counters.len() * 16;
+                if !chunk.is_empty()
+                    && (chunk.len() >= INDEX_BATCH_MAX_ENTRIES
+                        || chunk_bytes + est > INDEX_BATCH_MAX_BYTES)
+                {
+                    let _ = peer
+                        .tx
+                        .send(Outbound {
+                            msg: WireMsg::IndexBatch {
+                                folder_id: folder_id.clone(),
+                                epoch: local_epoch,
+                                entries: std::mem::take(&mut chunk),
+                                max_seq: 0,
+                                is_full: false,
+                            },
+                            compress: self.config.options.compression,
+                        })
+                        .await;
+                    chunk_bytes = 0;
+                }
+                chunk_bytes += est;
+                chunk.push(entry);
+            }
+            if !chunk.is_empty() {
+                let _ = peer
+                    .tx
+                    .send(Outbound {
+                        msg: WireMsg::IndexBatch {
+                            folder_id: folder_id.clone(),
+                            epoch: local_epoch,
+                            entries: chunk,
+                            max_seq: 0,
+                            is_full: false,
+                        },
+                        compress: self.config.options.compression,
+                    })
+                    .await;
+            }
         }
 
         // Contiguous applied frontier tracking:
@@ -1577,12 +1678,19 @@ impl SyncEngine {
             });
         }
 
-        if pulled_any_for_other_peers {
-            if let Some(w) = fr.watcher.lock().unwrap().as_ref() {
-                w.refresh_watches(&ignore);
-            }
+        if pulled_any_for_other_peers
+            && let Some(w) = fr.watcher.lock().unwrap().as_ref()
+        {
+            w.refresh_watches(&ignore);
+        }
+        if merged_any_clocks || pulled_any_for_other_peers {
+            let exclude = if merged_any_clocks {
+                None
+            } else {
+                Some(peer_id)
+            };
             self.clone()
-                .push_folder_updates_to_all_peers(&folder_id, Some(peer_id))
+                .push_folder_updates_to_all_peers(&folder_id, exclude)
                 .await;
         }
 
