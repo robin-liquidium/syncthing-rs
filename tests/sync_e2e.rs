@@ -340,6 +340,25 @@ async fn identical_files_on_initial_migration_produce_zero_conflicts() {
     assert!(a.engine.list_conflicts(None).is_empty());
     assert!(b.engine.list_conflicts(None).is_empty());
 
+    // Regression: NFD/NFC accented filename (like macOS APFS decomposed UTF-8) must NOT trigger
+    // a false "case-only filename collision" when updated from peer B.
+    let nfd_name = "cafe\u{0301}_n\u{0303}.txt";
+    let nfc_name = "caf\u{00E9}_\u{00F1}.txt";
+    fs::write(a.folder_dir.join(nfd_name), "v1 accented").unwrap();
+    a.engine.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(b.folder_dir.join(nfc_name)).ok().as_deref() == Some("v1 accented")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fs::write(b.folder_dir.join(nfc_name), "v2 accented").unwrap();
+    b.engine.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(a.folder_dir.join(nfd_name)).ok().as_deref() == Some("v2 accented")
+    })
+    .await;
+    assert!(a.engine.status().folders[0].last_error.is_none());
+
     a.shutdown();
     b.shutdown();
 }

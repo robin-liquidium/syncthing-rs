@@ -2631,12 +2631,16 @@ fn path_exists_exact_case(root: &Path, rel: &str) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
+        use unicode_normalization::UnicodeNormalization;
         let mut cur = root.to_path_buf();
         for seg in rel.split('/').filter(|s| !s.is_empty()) {
             let Ok(entries) = fs::read_dir(&cur) else { return false };
             let mut found = false;
             for ent in entries.filter_map(|e| e.ok()) {
-                if ent.file_name().to_str() == Some(seg) {
+                if let Some(name) = ent.file_name().to_str()
+                    && (name == seg
+                        || ((!name.is_ascii() || !seg.is_ascii()) && name.nfc().eq(seg.nfc())))
+                {
                     found = true;
                     break;
                 }
