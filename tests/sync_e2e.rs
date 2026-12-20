@@ -9,7 +9,9 @@ use syncthing_rs::config::{
     VersioningConfig,
 };
 use syncthing_rs::control::{send_control_request, ControlRequest, ControlResponse};
+use syncthing_rs::db::StateDb;
 use syncthing_rs::identity::Identity;
+use syncthing_rs::scanner::accept_folder_path;
 use syncthing_rs::sync_engine::SyncEngine;
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -990,4 +992,89 @@ fn security_hardening_regressions() {
     let stats = db.folder_stats("f").unwrap();
     assert_eq!(stats.dirs, 2);
     assert_eq!(stats.bytes, 0);
+}
+
+#[tokio::test]
+async fn changed_folder_path_never_deletes_on_peer_and_accept_merges() {
+    let files = |f: &Path| {
+        fs::write(f.join("same.txt"), "same").unwrap();
+        fs::write(f.join("only_old.txt"), "only in the old directory").unwrap();
+        fs::write(f.join("differs.txt"), "current").unwrap();
+    };
+    let (a, b) = start_pair(true, false, files, files).await;
+    wait_until(Duration::from_secs(5), || a.engine.status().peers.iter().any(|p| p.connected)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Restart A with the folder pointing at another directory that also has a marker.
+    let _ = a.shutdown_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let new_root = a._dir.path().join("elsewhere");
+    fs::create_dir_all(new_root.join(".stfolder")).unwrap();
+    fs::write(new_root.join("same.txt"), "same").unwrap();
+    fs::write(new_root.join("differs.txt"), "stale").unwrap();
+    set_mtime_secs(&new_root.join("differs.txt"), 1_700_000_000);
+    let mut cfg = a.engine.config.clone();
+    cfg.folders[0].path = new_root.clone();
+    let start = |cfg: Config| {
+        let eng = SyncEngine::new(cfg, a.state_dir.clone()).unwrap();
+        let (tx, rx) = watch::channel(false);
+        async move {
+            eng.clone().run(rx).await.unwrap();
+            (eng, tx)
+        }
+    };
+
+    let (eng, stop) = start(cfg.clone()).await;
+    wait_until(Duration::from_secs(5), || eng.status().peers.iter().any(|p| p.connected)).await;
+    // A change on B must not land in the unconfirmed directory either.
+    fs::write(b.folder_dir.join("new_on_b.txt"), "new").unwrap();
+    b.engine.clone().scan_full_folder("test").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let st = eng.status();
+    assert_eq!(st.folders[0].state, "error");
+    assert!(st.folders[0].last_error.as_deref().unwrap().contains("accept-path test"));
+    assert!(b.folder_dir.join("only_old.txt").exists(), "peer lost a file");
+    assert_eq!(fs::read_to_string(b.folder_dir.join("differs.txt")).unwrap(), "current");
+    assert!(!new_root.join("only_old.txt").exists());
+    assert!(!new_root.join("new_on_b.txt").exists());
+    let _ = stop.send(true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // After confirming, the directories merge and nothing is lost on either side.
+    let db = StateDb::open(&a.state_dir.join("state.db"), 512).unwrap();
+    accept_folder_path(&db, &cfg.folders[0], 24).unwrap();
+    drop(db);
+    let (eng, stop) = start(cfg).await;
+    wait_until(Duration::from_secs(8), || {
+        new_root.join("only_old.txt").exists()
+            && new_root.join("new_on_b.txt").exists()
+            && fs::read_to_string(new_root.join("differs.txt")).ok().as_deref() == Some("current")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for f in ["same.txt", "only_old.txt", "differs.txt", "new_on_b.txt"] {
+        assert!(b.folder_dir.join(f).exists(), "peer lost {f}");
+    }
+    assert_eq!(fs::read_to_string(b.folder_dir.join("differs.txt")).unwrap(), "current");
+    let conflicts = eng.list_conflicts(None);
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(fs::read_to_string(new_root.join(&conflicts[0].1)).unwrap(), "stale");
+
+    // Later edits flow normally in both directions.
+    fs::write(new_root.join("same.txt"), "edited on A").unwrap();
+    eng.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(b.folder_dir.join("same.txt")).ok().as_deref() == Some("edited on A")
+    })
+    .await;
+    fs::write(b.folder_dir.join("only_old.txt"), "edited on B").unwrap();
+    b.engine.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(new_root.join("only_old.txt")).ok().as_deref() == Some("edited on B")
+    })
+    .await;
+    assert_eq!(eng.list_conflicts(None).len(), 1);
+
+    let _ = stop.send(true);
+    b.shutdown();
 }

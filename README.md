@@ -26,7 +26,14 @@ syncthing-rs serve [--config PATH]
 syncthing-rs status [--json]
 syncthing-rs scan [FOLDER_ID]
 syncthing-rs conflicts [FOLDER_ID]
+syncthing-rs accept-path FOLDER_ID
 ```
+
+## Moving a folder
+
+If a folder's `path` points to a different directory than before, that folder stops syncing and `status` shows an error. This protects the other devices: files missing from the new directory would otherwise count as deleted there too.
+
+To confirm the move, stop the daemon, run `syncthing-rs accept-path FOLDER_ID` and start it again. The folder then syncs like a newly added one: missing files are downloaded, and files that differ keep both versions. Files you deleted while the daemon was stopped come back.
 
 ## Service templates
 

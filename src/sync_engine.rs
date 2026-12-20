@@ -29,7 +29,7 @@ use crate::hasher::{
 use crate::identity::{DeviceId, Identity};
 use crate::ignore::IgnoreMatcher;
 use crate::protocol::{read_frame, write_frame, FolderHello, WireMsg, PROTOCOL_VERSION};
-use crate::scanner::{check_marker, normalize_rel_path, scan_folder, scan_paths};
+use crate::scanner::{check_root, normalize_rel_path, scan_folder, scan_paths};
 use crate::versioning::{self, ensure_no_symlink_ancestors};
 use crate::watcher::{FolderWatcher, WatchBatch};
 use crate::{log_debug, log_error, log_info, log_warn};
@@ -1227,7 +1227,8 @@ impl SyncEngine {
         if fr.cfg.paused || !*fr.ignore_valid.lock().unwrap() {
             return;
         }
-        if let Err(e) = check_marker(&fr.cfg) {
+        let root_check = check_root(&self.db.lock().unwrap(), &fr.cfg);
+        if let Err(e) = root_check {
             log_error!("refusing pull folder={folder_id}: {e}");
             *fr.last_error.lock().unwrap() = Some(e.to_string());
             *fr.state.lock().unwrap() = "error".to_string();
