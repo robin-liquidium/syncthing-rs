@@ -614,6 +614,32 @@ fn import_syncthing_xml_fixture() {
     let _ = SystemTime::now();
 }
 
+#[test]
+fn import_syncthing_xml_decodes_escaped_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml_path = dir.path().join("config.xml");
+    fs::write(
+        &xml_path,
+        r#"<configuration version="52">
+    <folder id="rd" label="R&amp;D &#34;docs&#34;" path="/tmp/R&amp;D">
+        <versioning type="staggered">
+            <fsPath>/tmp/old &amp; Robin&#39;s versions</fsPath>
+        </versioning>
+    </folder>
+</configuration>"#,
+    )
+    .unwrap();
+
+    let cfg = import_syncthing_xml(&xml_path, Some("laptop".into())).unwrap();
+    let f = &cfg.folders[0];
+    assert_eq!(f.label, "R&D \"docs\"");
+    assert_eq!(f.path, Path::new("/tmp/R&D"));
+    assert_eq!(
+        f.versioning.fs_path.as_deref(),
+        Some(Path::new("/tmp/old & Robin's versions"))
+    );
+}
+
 #[tokio::test]
 async fn conflict_delete_vs_modify_preserves_live_file() {
     let dir_a = tempfile::tempdir().unwrap();
