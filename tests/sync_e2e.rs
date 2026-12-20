@@ -353,8 +353,9 @@ async fn identical_files_on_initial_migration_produce_zero_conflicts() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     fs::write(b.folder_dir.join(nfc_name), "v2 accented").unwrap();
     b.engine.clone().scan_full_folder("test").await;
+    // Linux renames the file to NFC on disk; APFS finds it under either form.
     wait_until(Duration::from_secs(5), || {
-        fs::read_to_string(a.folder_dir.join(nfd_name)).ok().as_deref() == Some("v2 accented")
+        fs::read_to_string(a.folder_dir.join(nfc_name)).ok().as_deref() == Some("v2 accented")
     })
     .await;
     assert!(a.engine.status().folders[0].last_error.is_none());
@@ -612,6 +613,57 @@ fn import_syncthing_xml_fixture() {
     );
     assert!(cfg.peers.iter().any(|p| p.address.as_deref() == Some("198.51.100.10:22000")));
     let _ = SystemTime::now();
+}
+
+#[test]
+fn import_syncthing_xml_decodes_escaped_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml_path = dir.path().join("config.xml");
+    fs::write(
+        &xml_path,
+        r#"<configuration version="52">
+    <folder id="rd" label="R&amp;D &#34;docs&#34;" path="/tmp/R&amp;D">
+        <versioning type="staggered">
+            <fsPath>/tmp/old &amp; Robin&#39;s versions</fsPath>
+        </versioning>
+    </folder>
+</configuration>"#,
+    )
+    .unwrap();
+
+    let cfg = import_syncthing_xml(&xml_path, Some("laptop".into())).unwrap();
+    let f = &cfg.folders[0];
+    assert_eq!(f.label, "R&D \"docs\"");
+    assert_eq!(f.path, Path::new("/tmp/R&D"));
+    assert_eq!(
+        f.versioning.fs_path.as_deref(),
+        Some(Path::new("/tmp/old & Robin's versions"))
+    );
+}
+
+#[test]
+fn import_syncthing_xml_keeps_tabs_and_cdata_and_rejects_unknown_entities() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml_path = dir.path().join("config.xml");
+    let import = |xml: &str| {
+        fs::write(&xml_path, xml).unwrap();
+        import_syncthing_xml(&xml_path, Some("laptop".into()))
+    };
+
+    let cfg = import(
+        "<configuration><folder id=\"t\" path=\"/srv/Team\tDocs\"></folder>\
+         <device id=\"AAAAAAA\"><address>tcp:<![CDATA[//]]>192.0.2.10:22000</address></device>\
+         </configuration>",
+    )
+    .unwrap();
+    assert_eq!(cfg.folders[0].path, Path::new("/srv/Team\tDocs"));
+    assert_eq!(cfg.peers[0].address.as_deref(), Some("192.0.2.10:22000"));
+
+    assert!(import("<configuration><folder id=\"t\" path=\"/a&nope;b\"></folder></configuration>").is_err());
+    assert!(
+        import("<configuration><folder id=\"t\"><markerName>a&nope;b</markerName></folder></configuration>")
+            .is_err()
+    );
 }
 
 #[tokio::test]

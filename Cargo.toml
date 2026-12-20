@@ -13,10 +13,10 @@ libc = "0.2"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
 postcard = { version = "1.1", features = ["alloc"] }
-quick-xml = "0.37"
+quick-xml = "0.42"
 rand = "0.9"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
-rusqlite = { version = "0.35", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2.2"
 serde = { version = "1.0", features = ["derive"] }

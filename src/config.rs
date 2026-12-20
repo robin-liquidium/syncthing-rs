@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use quick_xml::events::Event;
+use quick_xml::escape::{resolve_predefined_entity, unescape};
+use quick_xml::events::attributes::Attribute;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -223,13 +225,33 @@ pub fn expand_tilde(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+fn xml_err(e: impl std::fmt::Display) -> ConfigError {
+    ConfigError::Xml(e.to_string())
+}
+
+/// Decode references but keep literal tabs, like Syncthing's own parser does.
+fn attr_value(attr: &Attribute<'_>) -> Result<String, ConfigError> {
+    unescape(&attr.value).map(|v| v.into_owned()).map_err(xml_err)
+}
+
+/// Append the character behind a reference such as `&amp;` or `&#39;`.
+fn push_reference(text: &mut String, r: &BytesRef<'_>) -> Result<(), ConfigError> {
+    if let Some(c) = r.resolve_char_ref().map_err(xml_err)? {
+        text.push(c);
+    } else if let Some(s) = resolve_predefined_entity(r) {
+        text.push_str(s);
+    } else {
+        return Err(ConfigError::Xml(format!("unknown entity &{};", &**r)));
+    }
+    Ok(())
+}
+
 /// Import folders, versioning, ignores settings, and peer addresses from an existing
 /// Syncthing `config.xml`. Note: peer `device_id`s must be updated to the peer's
 /// `syncthing-rs` device ID once both nodes have initialized their Ed25519 keys.
 pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Result<Config, ConfigError> {
     let content = fs::read_to_string(xml_path)?;
     let mut reader = Reader::from_str(&content);
-    reader.config_mut().trim_text(true);
 
     let mut folders = Vec::new();
     let mut peers = Vec::new();
@@ -238,13 +260,16 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
     let mut cur_peer: Option<PeerConfig> = None;
     let mut in_versioning = false;
     let mut cur_tag = String::new();
+    // quick-xml reports `A &amp; B` as several events, so text is collected until the end tag.
+    let mut cur_text = String::new();
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_string();
                 cur_tag = tag.clone();
+                cur_text.clear();
                 if tag == "defaults" {
                     in_defaults = true;
                 } else if !in_defaults && tag == "folder" {
@@ -265,12 +290,12 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                         versioning: VersioningConfig::default(),
                     };
                     for attr in e.attributes().flatten() {
-                        let k = String::from_utf8_lossy(attr.key.as_ref());
-                        let v = String::from_utf8_lossy(&attr.value);
-                        match k.as_ref() {
-                            "id" => f.id = v.into_owned(),
-                            "label" => f.label = v.into_owned(),
-                            "path" => f.path = PathBuf::from(v.as_ref()),
+                        let k = attr.key.as_ref();
+                        let v = attr_value(&attr)?;
+                        match k {
+                            "id" => f.id = v,
+                            "label" => f.label = v,
+                            "path" => f.path = PathBuf::from(v),
                             "ignorePerms" => f.ignore_perms = v == "true",
                             "autoNormalize" => f.auto_normalize = v == "true",
                             "rescanIntervalS" => f.rescan_interval_s = v.parse().unwrap_or(21_600),
@@ -283,21 +308,21 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                 } else if !in_defaults && tag == "versioning" && cur_folder.is_some() {
                     in_versioning = true;
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"type"
+                        if attr.key.as_ref() == "type"
                             && let Some(f) = &mut cur_folder
                         {
-                            f.versioning.kind = String::from_utf8_lossy(&attr.value).into_owned();
+                            f.versioning.kind = attr_value(&attr)?;
                         }
                     }
                 } else if in_versioning && tag == "param" {
                     let (mut key, mut val) = (String::new(), String::new());
                     for attr in e.attributes().flatten() {
-                        let k = String::from_utf8_lossy(attr.key.as_ref());
-                        let v = String::from_utf8_lossy(&attr.value);
+                        let k = attr.key.as_ref();
+                        let v = attr_value(&attr)?;
                         if k == "key" {
-                            key = v.into_owned();
+                            key = v;
                         } else if k == "val" {
-                            val = v.into_owned();
+                            val = v;
                         }
                     }
                     if key == "maxAge"
@@ -309,8 +334,8 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                     // Track unit via cur_tag marker
                     let mut unit = String::new();
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"unit" {
-                            unit = String::from_utf8_lossy(&attr.value).into_owned();
+                        if attr.key.as_ref() == "unit" {
+                            unit = attr_value(&attr)?;
                         }
                     }
                     if unit == "%" {
@@ -324,11 +349,11 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                         paused: false,
                     };
                     for attr in e.attributes().flatten() {
-                        let k = String::from_utf8_lossy(attr.key.as_ref());
-                        let v = String::from_utf8_lossy(&attr.value);
-                        match k.as_ref() {
-                            "id" => p.device_id = v.into_owned(),
-                            "name" => p.name = v.into_owned(),
+                        let k = attr.key.as_ref();
+                        let v = attr_value(&attr)?;
+                        match k {
+                            "id" => p.device_id = v,
+                            "name" => p.name = v,
                             _ => {}
                         }
                     }
@@ -336,16 +361,16 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                 }
             }
             Ok(Event::Empty(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_string();
                 if in_versioning && tag == "param" {
                     let (mut key, mut val) = (String::new(), String::new());
                     for attr in e.attributes().flatten() {
-                        let k = String::from_utf8_lossy(attr.key.as_ref());
-                        let v = String::from_utf8_lossy(&attr.value);
+                        let k = attr.key.as_ref();
+                        let v = attr_value(&attr)?;
                         if k == "key" {
-                            key = v.into_owned();
+                            key = v;
                         } else if k == "val" {
-                            val = v.into_owned();
+                            val = v;
                         }
                     }
                     if key == "maxAge"
@@ -355,12 +380,14 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                     }
                 }
             }
-            Ok(Event::Text(t)) => {
-                let val = t.unescape().unwrap_or_default().trim().to_string();
+            Ok(Event::Text(t)) => cur_text.push_str(&t.xml10_content()),
+            Ok(Event::CData(t)) => cur_text.push_str(&t.xml10_content()),
+            Ok(Event::GeneralRef(r)) => push_reference(&mut cur_text, &r)?,
+            Ok(Event::End(e)) => {
+                let val = cur_text.trim().to_string();
                 if val.is_empty() {
-                    continue;
-                }
-                if let Some(f) = &mut cur_folder {
+                    // Whitespace between elements, or an empty field: keep the default.
+                } else if let Some(f) = &mut cur_folder {
                     if in_versioning {
                         match cur_tag.as_str() {
                             "cleanupIntervalS" => {
@@ -391,9 +418,7 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                         _ => {}
                     }
                 }
-            }
-            Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_string();
                 if tag == "defaults" {
                     in_defaults = false;
                 } else if tag == "versioning" {
@@ -413,6 +438,7 @@ pub fn import_syncthing_xml(xml_path: &Path, local_name: Option<String>) -> Resu
                     }
                 }
                 cur_tag.clear();
+                cur_text.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(ConfigError::Xml(e.to_string())),
