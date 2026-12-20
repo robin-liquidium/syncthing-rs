@@ -353,8 +353,9 @@ async fn identical_files_on_initial_migration_produce_zero_conflicts() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     fs::write(b.folder_dir.join(nfc_name), "v2 accented").unwrap();
     b.engine.clone().scan_full_folder("test").await;
+    // Linux renames the file to NFC on disk; APFS finds it under either form.
     wait_until(Duration::from_secs(5), || {
-        fs::read_to_string(a.folder_dir.join(nfd_name)).ok().as_deref() == Some("v2 accented")
+        fs::read_to_string(a.folder_dir.join(nfc_name)).ok().as_deref() == Some("v2 accented")
     })
     .await;
     assert!(a.engine.status().folders[0].last_error.is_none());
