@@ -28,6 +28,16 @@ syncthing-rs scan [FOLDER_ID]
 syncthing-rs conflicts [FOLDER_ID]
 ```
 
+## Moving a folder
+
+If a folder's `path` points to a different directory than before, that folder stops syncing and `status` shows an error. Otherwise files missing from the new directory would count as deleted on the other devices too.
+
+Either restore the old path, or give the folder a new `id` on every device and restart them. It then syncs like a newly added folder: identical files match up, missing files are copied over, and files that differ follow the normal conflict rules.
+
+When updating from a version without this check, start the new version once with the old path before changing it. That first start records the current directory.
+
+This check compares paths. If you replace the directory itself and keep the same path, leave out `.stfolder` until the contents are complete.
+
 ## Service templates
 
 - macOS `launchd`: [deploy/syncthing-rs.plist](deploy/syncthing-rs.plist) (replace `/path/to/...` placeholders with your install/log paths)

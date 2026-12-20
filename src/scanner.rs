@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +21,11 @@ use crate::log_warn;
 pub enum ScanError {
     #[error("folder marker missing: {0}")]
     MarkerMissing(String),
+    #[error(
+        "folder path changed from \"{old}\" to \"{new}\", sync stopped. Restore the old path, or \
+         give the folder a new `id` on every device to sync the new directory as a new folder"
+    )]
+    PathChanged { old: String, new: String },
     #[error("ignore file error: {0}")]
     Ignore(String),
     #[error("database error: {0}")]
@@ -57,6 +63,44 @@ pub fn check_marker(folder: &FolderConfig) -> Result<(), ScanError> {
         }
     }
     Ok(())
+}
+
+/// Check the marker, and that the folder still points at the directory its index was built from.
+/// The first successful check records that directory.
+///
+/// Against a different directory the old index would read every missing file as deleted, and
+/// peers would then delete those files too.
+pub fn check_root(db: &StateDb, folder: &FolderConfig) -> Result<(), ScanError> {
+    if let Some(root) = compare_root(folder, db.get_folder_root(&folder.id)?)? {
+        record_root(db, folder, &root)?;
+    }
+    Ok(())
+}
+
+pub fn record_root(db: &StateDb, folder: &FolderConfig, root: &Path) -> Result<(), DbError> {
+    db.set_folder_root(&folder.id, root.as_os_str().as_bytes())
+}
+
+/// Like `check_root`, without touching the database. Returns the directory if none was recorded.
+pub fn compare_root(
+    folder: &FolderConfig,
+    recorded: Option<Vec<u8>>,
+) -> Result<Option<PathBuf>, ScanError> {
+    // Compare first: a changed path must be reported even if the new directory has no marker yet.
+    if let Some(old) = &recorded
+        && let Ok(root) = fs::canonicalize(crate::config::expand_tilde(&folder.path))
+        && old.as_slice() != root.as_os_str().as_bytes()
+    {
+        return Err(ScanError::PathChanged {
+            old: String::from_utf8_lossy(old).into_owned(),
+            new: root.display().to_string(),
+        });
+    }
+    check_marker(folder)?;
+    if recorded.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(fs::canonicalize(crate::config::expand_tilde(&folder.path))?))
 }
 
 /// Normalize a folder-relative path into POSIX UTF-8 (NFC if `auto_normalize`).
@@ -153,7 +197,7 @@ pub fn scan_folder(
     local_device_u64: u64,
     keep_temps_h: u64,
 ) -> Result<(ScanReport, IgnoreMatcher), ScanError> {
-    check_marker(folder)?;
+    check_root(db, folder)?;
     let root = crate::config::expand_tilde(&folder.path);
     let ignore = IgnoreMatcher::load_for_folder(&root)
         .map_err(|e| ScanError::Ignore(e.to_string()))?;
@@ -326,7 +370,7 @@ pub fn scan_paths(
     local_device_u64: u64,
     rel_paths: &[String],
 ) -> Result<ScanReport, ScanError> {
-    check_marker(folder)?;
+    check_root(db, folder)?;
     let root = crate::config::expand_tilde(&folder.path);
     let mut report = ScanReport::default();
 

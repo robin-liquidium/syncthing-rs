@@ -991,3 +991,94 @@ fn security_hardening_regressions() {
     assert_eq!(stats.dirs, 2);
     assert_eq!(stats.bytes, 0);
 }
+
+#[tokio::test]
+async fn changed_folder_path_stops_sync_and_new_id_merges() {
+    async fn start(cfg: Config, state: &Path) -> (Arc<SyncEngine>, watch::Sender<bool>, std::net::SocketAddr) {
+        let eng = SyncEngine::new(cfg, state.to_path_buf()).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let addr = eng.clone().run(rx).await.unwrap();
+        (eng, tx, addr)
+    }
+    let settle = || tokio::time::sleep(Duration::from_millis(500));
+
+    let (a, b) = start_pair(
+        true,
+        false,
+        |f| {
+            fs::write(f.join("same.txt"), "same").unwrap();
+            fs::write(f.join("from_a.txt"), "synced from A").unwrap();
+            fs::write(f.join("deleted_before_restart.txt"), "x").unwrap();
+        },
+        |f| fs::write(f.join("same.txt"), "same").unwrap(),
+    )
+    .await;
+    wait_until(Duration::from_secs(5), || {
+        b.folder_dir.join("from_a.txt").exists() && b.folder_dir.join("deleted_before_restart.txt").exists()
+    })
+    .await;
+    settle().await;
+
+    // Restart A with the folder pointing at another directory that also has a marker.
+    let _ = a.shutdown_tx.send(true);
+    settle().await;
+    let new_root = a._dir.path().join("elsewhere");
+    fs::create_dir_all(&new_root).unwrap();
+    fs::write(new_root.join("same.txt"), "same").unwrap();
+    fs::write(new_root.join("from_a.txt"), "older copy").unwrap();
+    set_mtime_secs(&new_root.join("from_a.txt"), 1_700_000_000);
+    let mut cfg_a = a.engine.config.clone();
+    cfg_a.folders[0].path = new_root.clone();
+
+    // The path change is caught with or without a marker in the new directory.
+    let (eng, stop, _) = start(cfg_a.clone(), &a.state_dir).await;
+    let st = eng.status();
+    assert!(st.folders[0].paused);
+    assert!(st.folders[0].last_error.as_deref().unwrap().contains("folder path changed"));
+    let _ = stop.send(true);
+    settle().await;
+    fs::create_dir(new_root.join(".stfolder")).unwrap();
+
+    let (eng, stop, _) = start(cfg_a.clone(), &a.state_dir).await;
+    wait_until(Duration::from_secs(5), || eng.status().peers.iter().any(|p| p.connected)).await;
+    fs::write(b.folder_dir.join("new_on_b.txt"), "new").unwrap();
+    b.engine.clone().scan_full_folder("test").await;
+    fs::write(new_root.join("new_on_a.txt"), "new").unwrap();
+    eng.clone().scan_full_folder("test").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let st = eng.status();
+    assert_eq!(st.folders[0].state, "error");
+    assert!(st.folders[0].last_error.as_deref().unwrap().contains("folder path changed"));
+    assert!(b.folder_dir.join("deleted_before_restart.txt").exists(), "peer lost a file");
+    assert_eq!(fs::read_to_string(b.folder_dir.join("from_a.txt")).unwrap(), "synced from A");
+    assert!(!b.folder_dir.join("new_on_a.txt").exists());
+    assert!(!new_root.join("deleted_before_restart.txt").exists());
+    assert!(!new_root.join("new_on_b.txt").exists());
+    let _ = stop.send(true);
+
+    // With a new folder ID on both devices the directories merge and nothing is lost.
+    let _ = b.shutdown_tx.send(true);
+    settle().await;
+    let mut cfg_b = b.engine.config.clone();
+    cfg_b.folders[0].id = "moved".into();
+    let (eng_b, stop_b, addr_b) = start(cfg_b, &b.state_dir).await;
+    cfg_a.folders[0].id = "moved".into();
+    cfg_a.peers[0].address = Some(addr_b.to_string());
+    let (eng_a, stop_a, _) = start(cfg_a, &a.state_dir).await;
+    wait_until(Duration::from_secs(8), || {
+        new_root.join("deleted_before_restart.txt").exists()
+            && new_root.join("new_on_b.txt").exists()
+            && b.folder_dir.join("new_on_a.txt").exists()
+            && fs::read_to_string(new_root.join("from_a.txt")).ok().as_deref() == Some("synced from A")
+    })
+    .await;
+    settle().await;
+    assert_eq!(fs::read_to_string(b.folder_dir.join("from_a.txt")).unwrap(), "synced from A");
+    let conflicts = eng_a.list_conflicts(None);
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(fs::read_to_string(new_root.join(&conflicts[0].1)).unwrap(), "older copy");
+    assert!(eng_b.status().folders[0].last_error.is_none());
+
+    let _ = stop_a.send(true);
+    let _ = stop_b.send(true);
+}

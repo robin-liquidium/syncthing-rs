@@ -143,6 +143,11 @@ impl StateDb {
                 ignore_fp BLOB NOT NULL
             ) WITHOUT ROWID;
 
+            CREATE TABLE IF NOT EXISTS folder_root (
+                folder_id TEXT PRIMARY KEY,
+                root BLOB NOT NULL
+            ) WITHOUT ROWID;
+
             CREATE TABLE IF NOT EXISTS peer_progress (
                 folder_id TEXT NOT NULL,
                 peer_id INTEGER NOT NULL,
@@ -238,6 +243,27 @@ impl StateDb {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Directory the folder's index was built from.
+    pub fn get_folder_root(&self, folder_id: &str) -> Result<Option<Vec<u8>>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT root FROM folder_root WHERE folder_id = ?1",
+                params![folder_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_folder_root(&self, folder_id: &str, root: &[u8]) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO folder_root (folder_id, root) VALUES (?1, ?2)
+             ON CONFLICT(folder_id) DO UPDATE SET root = excluded.root",
+            params![folder_id, root],
+        )?;
+        Ok(())
     }
 
     pub fn update_ignore_fp(&self, folder_id: &str, fp: &[u8; 32]) -> Result<(), DbError> {

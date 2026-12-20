@@ -29,7 +29,9 @@ use crate::hasher::{
 use crate::identity::{DeviceId, Identity};
 use crate::ignore::IgnoreMatcher;
 use crate::protocol::{read_frame, write_frame, FolderHello, WireMsg, PROTOCOL_VERSION};
-use crate::scanner::{check_marker, normalize_rel_path, scan_folder, scan_paths};
+use crate::scanner::{
+    check_root, compare_root, normalize_rel_path, record_root, scan_folder, scan_paths, ScanError,
+};
 use crate::versioning::{self, ensure_no_symlink_ancestors};
 use crate::watcher::{FolderWatcher, WatchBatch};
 use crate::{log_debug, log_error, log_info, log_warn};
@@ -174,14 +176,23 @@ impl SyncEngine {
         let mut folders = HashMap::new();
         for f in &config.folders {
             let root = expand_tilde(&f.path);
-            let (ignore, ignore_valid, init_err) = match IgnoreMatcher::load_for_folder(&root) {
+            let (ignore, ignore_valid, mut init_err) = match IgnoreMatcher::load_for_folder(&root) {
                 Ok(ig) => (ig, true, None),
                 Err(e) => (IgnoreMatcher::default(), false, Some(format!("ignore load error: {e}"))),
             };
             db.ensure_folder(&f.id)?;
+            // Treat a folder whose path changed as paused, so nothing is scanned, sent or received.
+            let mut cfg = f.clone();
+            if !f.paused
+                && let Err(e @ ScanError::PathChanged { .. }) = check_root(&db, f)
+            {
+                log_error!("folder={}: {e}", f.id);
+                init_err = Some(e.to_string());
+                cfg.paused = true;
+            }
             let init_state = if f.paused {
                 "paused"
-            } else if !ignore_valid {
+            } else if cfg.paused || !ignore_valid {
                 "error"
             } else {
                 "idle"
@@ -189,7 +200,7 @@ impl SyncEngine {
             folders.insert(
                 f.id.clone(),
                 Arc::new(FolderRuntime {
-                    cfg: f.clone(),
+                    cfg,
                     root,
                     ignore: Arc::new(Mutex::new(ignore)),
                     ignore_valid: Mutex::new(ignore_valid),
@@ -1170,7 +1181,7 @@ impl SyncEngine {
         let res = tokio::task::spawn_blocking(move || {
             let db = db_arc.lock().unwrap();
             let rep = scan_paths(&db, &cfg, &mut ignore_clone, local_u64, &paths)?;
-            Ok::<_, crate::scanner::ScanError>((rep, ignore_clone))
+            Ok::<_, ScanError>((rep, ignore_clone))
         })
         .await;
 
@@ -1227,7 +1238,15 @@ impl SyncEngine {
         if fr.cfg.paused || !*fr.ignore_valid.lock().unwrap() {
             return;
         }
-        if let Err(e) = check_marker(&fr.cfg) {
+        let recorded = self.db.lock().unwrap().get_folder_root(&folder_id);
+        let root_check = recorded
+            .map_err(ScanError::from)
+            .and_then(|r| compare_root(&fr.cfg, r))
+            .and_then(|new_root| match new_root {
+                Some(root) => Ok(record_root(&self.db.lock().unwrap(), &fr.cfg, &root)?),
+                None => Ok(()),
+            });
+        if let Err(e) = root_check {
             log_error!("refusing pull folder={folder_id}: {e}");
             *fr.last_error.lock().unwrap() = Some(e.to_string());
             *fr.state.lock().unwrap() = "error".to_string();
