@@ -1,0 +1,39 @@
+[package]
+name = "syncthing-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Ultra-lean Rust file sync daemon inspired by Syncthing for Mac <-> Linux syncing"
+
+[dependencies]
+blake3 = "1.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+data-encoding = "2.9"
+libc = "0.2"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
+postcard = { version = "1.1", features = ["alloc"] }
+quick-xml = "0.37"
+rand = "0.9"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["rt-multi-thread", "net", "time", "sync", "signal", "io-util", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+toml = "0.8"
+unicode-normalization = "0.1"
+walkdir = "2.5"
+
+[dev-dependencies]
+tempfile = "3.20"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

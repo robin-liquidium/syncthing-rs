@@ -1,0 +1,17 @@
+[Unit]
+Description=syncthing-rs - Ultra-lean background file synchronization
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/syncthing-rs serve
+Restart=on-failure
+RestartSec=5
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
