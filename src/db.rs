@@ -245,7 +245,7 @@ impl StateDb {
             .map_err(Into::into)
     }
 
-    /// Directory the folder's index was built from. Empty means a path change was not finished.
+    /// Directory the folder's index was built from.
     pub fn get_folder_root(&self, folder_id: &str) -> Result<Option<Vec<u8>>, DbError> {
         self.conn
             .query_row(
@@ -264,29 +264,6 @@ impl StateDb {
             params![folder_id, root],
         )?;
         Ok(())
-    }
-
-    /// Drop the folder's index and peer progress so it syncs like a newly added folder.
-    /// `version_counter` is kept: peers have already seen clocks up to that value.
-    pub fn reset_folder(&self, folder_id: &str) -> Result<(), DbError> {
-        self.ensure_folder(folder_id)?;
-        self.begin()?;
-        let res = (|| -> Result<(), DbError> {
-            self.set_folder_root(folder_id, b"")?;
-            self.conn
-                .execute("DELETE FROM entries WHERE folder_id = ?1", params![folder_id])?;
-            self.conn
-                .execute("DELETE FROM peer_progress WHERE folder_id = ?1", params![folder_id])?;
-            self.conn.execute(
-                "UPDATE folder_meta SET epoch = ?2, local_seq = 0, ignore_fp = ?3 WHERE folder_id = ?1",
-                params![folder_id, now_unix_ns() as i64, &[0u8; 32][..]],
-            )?;
-            self.commit()
-        })();
-        if res.is_err() {
-            self.rollback();
-        }
-        res
     }
 
     pub fn update_ignore_fp(&self, folder_id: &str, fp: &[u8; 32]) -> Result<(), DbError> {

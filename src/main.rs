@@ -6,9 +6,7 @@ use syncthing_rs::config::{
     OptionsConfig,
 };
 use syncthing_rs::control::{send_control_request, ControlRequest, ControlResponse};
-use syncthing_rs::db::StateDb;
 use syncthing_rs::identity::Identity;
-use syncthing_rs::scanner::{accept_folder_path, check_root, ScanError};
 use syncthing_rs::sync_engine::SyncEngine;
 
 fn main() -> ExitCode {
@@ -31,7 +29,6 @@ fn main() -> ExitCode {
         "status" => cmd_status(&args[1..]),
         "scan" => cmd_scan(&args[1..]),
         "conflicts" => cmd_conflicts(&args[1..]),
-        "accept-path" => cmd_accept_path(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             print_help();
@@ -48,7 +45,6 @@ USAGE:\n  \
   syncthing-rs status [--config PATH] [--json]\n  \
   syncthing-rs scan [FOLDER_ID] [--config PATH]\n  \
   syncthing-rs conflicts [FOLDER_ID] [--config PATH]\n  \
-  syncthing-rs accept-path FOLDER_ID [--config PATH]\n  \
   syncthing-rs init [--config PATH] [--name NAME]\n  \
   syncthing-rs device-id [--config PATH]\n  \
   syncthing-rs import-syncthing --xml PATH [--out PATH] [--name NAME]",
@@ -393,54 +389,6 @@ fn cmd_conflicts(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("{e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// Confirm that a folder's `path` was changed on purpose. Needs the daemon stopped, because it
-/// replaces the folder's index.
-fn cmd_accept_path(args: &[String]) -> ExitCode {
-    let Some(id) = positional_arg(args) else {
-        eprintln!("FOLDER_ID is required");
-        return ExitCode::FAILURE;
-    };
-    let cfg_path = resolve_config_path(args);
-    let cfg = match Config::load(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("failed to load config {}: {e}", cfg_path.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    let Some(folder) = cfg.folders.iter().find(|f| f.id == id) else {
-        eprintln!("unknown folder: {}", sanitize_terminal(&id));
-        return ExitCode::FAILURE;
-    };
-    let state_dir = cfg.resolved_state_dir(Some(&cfg_path));
-    if std::os::unix::net::UnixStream::connect(state_dir.join("control.sock")).is_ok() {
-        eprintln!("the daemon is running, stop it first");
-        return ExitCode::FAILURE;
-    }
-    let res = StateDb::open(&state_dir.join("state.db"), cfg.options.db_cache_kib)
-        .map_err(ScanError::from)
-        .and_then(|db| match check_root(&db, folder) {
-            Err(ScanError::PathChanged { .. }) => {
-                accept_folder_path(&db, folder, cfg.options.keep_temporaries_h).map(Some)
-            }
-            other => other.map(|()| None),
-        });
-    match res {
-        Ok(Some(r)) => {
-            println!("accepted {} ({} items indexed), start the daemon to sync", folder.path.display(), r.scanned);
-            ExitCode::SUCCESS
-        }
-        Ok(None) => {
-            println!("path has not changed, nothing to do");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
             ExitCode::FAILURE
         }
     }

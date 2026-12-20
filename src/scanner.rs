@@ -22,10 +22,10 @@ pub enum ScanError {
     #[error("folder marker missing: {0}")]
     MarkerMissing(String),
     #[error(
-        "folder path changed from \"{old}\" to \"{new}\", sync stopped. Restore the old path, or stop \
-         the daemon and run `syncthing-rs accept-path {id}`"
+        "folder path changed from \"{old}\" to \"{new}\", sync stopped. Restore the old path, or \
+         give the folder a new `id` on every device to sync the new directory as a new folder"
     )]
-    PathChanged { id: String, old: String, new: String },
+    PathChanged { old: String, new: String },
     #[error("ignore file error: {0}")]
     Ignore(String),
     #[error("database error: {0}")]
@@ -65,27 +65,30 @@ pub fn check_marker(folder: &FolderConfig) -> Result<(), ScanError> {
     Ok(())
 }
 
-fn canonical_root(folder: &FolderConfig) -> std::io::Result<PathBuf> {
-    fs::canonicalize(crate::config::expand_tilde(&folder.path))
-}
-
 /// Check the marker, and that the folder still points at the directory its index was built from.
+/// The first successful check records that directory.
 ///
 /// Against a different directory the old index would read every missing file as deleted, and
 /// peers would then delete those files too.
 pub fn check_root(db: &StateDb, folder: &FolderConfig) -> Result<(), ScanError> {
+    if let Some(root) = compare_root(folder, db.get_folder_root(&folder.id)?)? {
+        db.set_folder_root(&folder.id, root.as_os_str().as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Like `check_root`, without touching the database. Returns the directory if none was recorded.
+pub fn compare_root(
+    folder: &FolderConfig,
+    recorded: Option<Vec<u8>>,
+) -> Result<Option<PathBuf>, ScanError> {
     check_marker(folder)?;
-    let root = canonical_root(folder)?;
-    match db.get_folder_root(&folder.id)? {
-        None => Ok(db.set_folder_root(&folder.id, root.as_os_str().as_bytes())?),
-        Some(old) if old == root.as_os_str().as_bytes() => Ok(()),
+    let root = fs::canonicalize(crate::config::expand_tilde(&folder.path))?;
+    match recorded {
+        None => Ok(Some(root)),
+        Some(old) if old == root.as_os_str().as_bytes() => Ok(None),
         Some(old) => Err(ScanError::PathChanged {
-            id: folder.id.clone(),
-            old: if old.is_empty() {
-                "(unfinished accept-path)".into()
-            } else {
-                String::from_utf8_lossy(&old).into_owned()
-            },
+            old: String::from_utf8_lossy(&old).into_owned(),
             new: root.display().to_string(),
         }),
     }
@@ -186,33 +189,6 @@ pub fn scan_folder(
     keep_temps_h: u64,
 ) -> Result<(ScanReport, IgnoreMatcher), ScanError> {
     check_root(db, folder)?;
-    scan_checked_folder(db, folder, local_device_u64, keep_temps_h)
-}
-
-/// Accept a changed folder path: rebuild the index from the new directory.
-///
-/// The scan runs under a one-off device ID, so every file's clock is concurrent with what peers
-/// hold. Identical files then merge, missing files are pulled, and differing files keep both
-/// versions. Nothing is announced as deleted. The path is only recorded once the scan is done.
-pub fn accept_folder_path(
-    db: &StateDb,
-    folder: &FolderConfig,
-    keep_temps_h: u64,
-) -> Result<ScanReport, ScanError> {
-    check_marker(folder)?;
-    let root = canonical_root(folder)?;
-    db.reset_folder(&folder.id)?;
-    let (report, _) = scan_checked_folder(db, folder, rand::random(), keep_temps_h)?;
-    db.set_folder_root(&folder.id, root.as_os_str().as_bytes())?;
-    Ok(report)
-}
-
-fn scan_checked_folder(
-    db: &StateDb,
-    folder: &FolderConfig,
-    local_device_u64: u64,
-    keep_temps_h: u64,
-) -> Result<(ScanReport, IgnoreMatcher), ScanError> {
     let root = crate::config::expand_tilde(&folder.path);
     let ignore = IgnoreMatcher::load_for_folder(&root)
         .map_err(|e| ScanError::Ignore(e.to_string()))?;
