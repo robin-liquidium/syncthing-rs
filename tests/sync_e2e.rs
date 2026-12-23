@@ -360,6 +360,44 @@ async fn identical_files_on_initial_migration_produce_zero_conflicts() {
     .await;
     assert!(a.engine.status().folders[0].last_error.is_none());
 
+    // Regression: touching an identical file with a newer mtime on B (e.g. static site rebuild)
+    // must update A's on-disk mtime in the ClockOrder::Less fast-path so neither host re-scans
+    // it in a loop and a subsequent delete from B succeeds immediately without drift errors.
+    let rebuilt = "rebuilt identical artifact\n";
+    fs::write(b.folder_dir.join("docs/rebuilt.html"), rebuilt).unwrap();
+    set_mtime_secs(&b.folder_dir.join("docs/rebuilt.html"), 1_760_000_200);
+    b.engine.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(a.folder_dir.join("docs/rebuilt.html")).ok().as_deref() == Some(rebuilt)
+    })
+    .await;
+    // B rewrites identical bytes with +200s mtime.
+    fs::write(b.folder_dir.join("docs/rebuilt.html"), rebuilt).unwrap();
+    set_mtime_secs(&b.folder_dir.join("docs/rebuilt.html"), 1_760_000_400);
+    b.engine.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(a.folder_dir.join("docs/rebuilt.html"))
+            .map(|m| m.mtime() == 1_760_000_400)
+            .unwrap_or(false)
+    })
+    .await;
+    // Full scan on A and B must now find ZERO changes (no ping-pong!).
+    let seq_a_before = a.engine.status().folders[0].local_seq;
+    let seq_b_before = b.engine.status().folders[0].local_seq;
+    a.engine.clone().scan_full_folder("test").await;
+    b.engine.clone().scan_full_folder("test").await;
+    assert_eq!(a.engine.status().folders[0].local_seq, seq_a_before, "A re-indexed unchanged file!");
+    assert_eq!(b.engine.status().folders[0].local_seq, seq_b_before, "B re-indexed unchanged file!");
+    // Deleting the rebuilt file on B must propagate cleanly to A with zero drift errors!
+    fs::remove_file(b.folder_dir.join("docs/rebuilt.html")).unwrap();
+    b.engine.clone().scan_full_folder("test").await;
+    wait_until(Duration::from_secs(5), || {
+        !a.folder_dir.join("docs/rebuilt.html").exists()
+    })
+    .await;
+    assert!(a.engine.status().folders[0].last_error.is_none());
+
     a.shutdown();
     b.shutdown();
 }

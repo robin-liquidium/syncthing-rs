@@ -104,6 +104,8 @@ struct ActivePeer {
     /// Tracks folders whose contiguous applied frontier stalled due to an error in `epoch`.
     /// Subsequent batches will not advance `recv_max_seq` / send `IndexAck` until a full sync succeeds.
     stalled_frontier: Mutex<HashMap<String, u64>>,
+    /// Deduplicated exponential-backoff retry state per folder: `(attempts, retry_in_flight)`.
+    retry_backoff: Mutex<HashMap<String, (u32, bool)>>,
     abort_tx: watch::Sender<bool>,
 }
 
@@ -564,6 +566,7 @@ impl SyncEngine {
             last_pong: last_pong.clone(),
             ack_notify: ack_notify.clone(),
             stalled_frontier: Mutex::new(HashMap::new()),
+            retry_backoff: Mutex::new(HashMap::new()),
             abort_tx: abort_tx.clone(),
         });
 
@@ -1325,6 +1328,7 @@ impl SyncEngine {
         let mut all_ok = true;
         let mut local_winners_to_push: Vec<FileEntry> = Vec::new();
         let mut conflicts_created: Vec<String> = Vec::new();
+        let mut paths_needing_rescan: Vec<String> = Vec::new();
         let mut pulled_any_for_other_peers = false;
         let mut merged_any_clocks = false;
 
@@ -1417,6 +1421,20 @@ impl SyncEngine {
                         if on_disk_matches {
                             let mut updated = remote.clone();
                             updated.path = norm_path.clone();
+                            let target = fr.root.join(&norm_path);
+                            // Keep on-disk mtime and DB mtime strictly in sync so subsequent scans
+                            // never re-hash unchanged files and remote deletes never false-positive
+                            // on `local_file_changed_since_index`!
+                            if !remote.deleted && remote.kind == EntryKind::File {
+                                if remote.mtime_ns != local.mtime_ns {
+                                    let _ = set_path_mtime_nofollow(&target, remote.mtime_ns);
+                                }
+                                if let Ok(m) = fs::symlink_metadata(&target) {
+                                    updated.mtime_ns = m.mtime() * 1_000_000_000 + m.mtime_nsec();
+                                } else {
+                                    updated.mtime_ns = local.mtime_ns;
+                                }
+                            }
                             if !fr.cfg.ignore_perms
                                 && !remote.deleted
                                 && remote.kind != EntryKind::Symlink
@@ -1424,7 +1442,6 @@ impl SyncEngine {
                                 && remote.mode != 0
                             {
                                 let safe_mode = sanitize_remote_mode(remote.mode, remote.kind);
-                                let target = fr.root.join(&norm_path);
                                 if fs::symlink_metadata(&target)
                                     .is_ok_and(|m| !m.file_type().is_symlink())
                                 {
@@ -1434,6 +1451,15 @@ impl SyncEngine {
                                         fs::Permissions::from_mode(safe_mode),
                                     );
                                 }
+                            }
+                            if remote.kind == EntryKind::Symlink {
+                                updated.mode = 0o777;
+                            } else if fr.cfg.ignore_perms {
+                                updated.mode = if remote.kind == EntryKind::Dir { 0o755 } else { 0o644 };
+                            } else if !remote.deleted
+                                && let Ok(m) = fs::symlink_metadata(&target)
+                            {
+                                updated.mode = m.mode() & 0o777;
                             }
                             let db = self.db.lock().unwrap();
                             if let Ok(seq) = db.next_seq_only(&folder_id) {
@@ -1449,7 +1475,20 @@ impl SyncEngine {
                             let merged = local.clock.merge(&remote.clock);
                             let mut updated = local.clone();
                             updated.clock = merged;
-                            updated.mtime_ns = local.mtime_ns.max(remote.mtime_ns);
+                            let target_mtime = local.mtime_ns.max(remote.mtime_ns);
+                            let target = fr.root.join(&norm_path);
+                            if !local.deleted && local.kind == EntryKind::File {
+                                if target_mtime != local.mtime_ns {
+                                    let _ = set_path_mtime_nofollow(&target, target_mtime);
+                                }
+                                if let Ok(m) = fs::symlink_metadata(&target) {
+                                    updated.mtime_ns = m.mtime() * 1_000_000_000 + m.mtime_nsec();
+                                } else {
+                                    updated.mtime_ns = local.mtime_ns;
+                                }
+                            } else {
+                                updated.mtime_ns = target_mtime;
+                            }
                             // If permissions matter and modes differ on a non-symlink entry,
                             // apply the deterministic winner's SAFE masked mode (never chmod symlinks,
                             // never set setuid/setgid/sticky bits, always keep owner rw).
@@ -1474,7 +1513,6 @@ impl SyncEngine {
                                 );
                                 if side == ConflictSide::RemoteWins && remote.mode != 0 {
                                     let safe_mode = sanitize_remote_mode(remote.mode, local.kind);
-                                    let target = fr.root.join(&norm_path);
                                     if fs::symlink_metadata(&target)
                                         .is_ok_and(|m| !m.file_type().is_symlink())
                                     {
@@ -1485,6 +1523,15 @@ impl SyncEngine {
                                         );
                                     }
                                 }
+                            }
+                            if local.kind == EntryKind::Symlink {
+                                updated.mode = 0o777;
+                            } else if fr.cfg.ignore_perms {
+                                updated.mode = if local.kind == EntryKind::Dir { 0o755 } else { 0o644 };
+                            } else if !local.deleted
+                                && let Ok(m) = fs::symlink_metadata(&target)
+                            {
+                                updated.mode = m.mode() & 0o777;
                             }
                             // The merged clock `{local, remote}` is strictly greater than `remote.clock`.
                             // Store with a fresh `local_seq` and `origin_peer = 0` so `peer_u64` learns
@@ -1570,9 +1617,27 @@ impl SyncEngine {
                 Err(e) => {
                     log_warn!("failed to apply folder={folder_id} path={norm_path}: {e}");
                     *fr.last_error.lock().unwrap() = Some(format!("{norm_path}: {e}"));
+                    if e.contains("local file changed since index") {
+                        paths_needing_rescan.push(norm_path);
+                    }
                     all_ok = false;
                 }
             }
+        }
+
+        if !paths_needing_rescan.is_empty() {
+            let db_arc = self.db.clone();
+            let cfg = fr.cfg.clone();
+            let mut ig = fr.ignore.lock().unwrap().clone();
+            let local_u64 = self.local_u64;
+            let _ = tokio::task::spawn_blocking(move || {
+                let db = db_arc.lock().unwrap();
+                let _ = scan_paths(&db, &cfg, &mut ig, local_u64, &paths_needing_rescan);
+            })
+            .await;
+            self.clone()
+                .push_folder_updates_to_all_peers(&folder_id, None)
+                .await;
         }
 
         if !conflicts_created.is_empty() {
@@ -1675,26 +1740,54 @@ impl SyncEngine {
             }
             if !is_stalled {
                 *fr.last_error.lock().unwrap() = None;
+                peer.retry_backoff.lock().unwrap().remove(&folder_id);
             }
         } else {
             peer.stalled_frontier
                 .lock()
                 .unwrap()
                 .insert(folder_id.clone(), epoch);
-            let fid_retry = folder_id.clone();
-            let peer_retry = peer.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let _ = peer_retry
-                    .tx
-                    .send(Outbound {
-                        msg: WireMsg::RequestFullIndex {
-                            folder_id: fid_retry,
-                        },
-                        compress: false,
-                    })
-                    .await;
-            });
+            let delay_secs = {
+                let mut map = peer.retry_backoff.lock().unwrap();
+                let entry = map.entry(folder_id.clone()).or_insert((0, false));
+                if entry.1 {
+                    None
+                } else {
+                    let delay = match entry.0 {
+                        0 => 5,
+                        1 => 15,
+                        2 => 60,
+                        _ => 300,
+                    };
+                    entry.0 = entry.0.saturating_add(1);
+                    entry.1 = true;
+                    Some(delay)
+                }
+            };
+            if let Some(delay) = delay_secs {
+                let fid_retry = folder_id.clone();
+                let peer_retry = peer.clone();
+                let mut abort_rx = peer.abort_tx.subscribe();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {
+                            if let Some(e) = peer_retry.retry_backoff.lock().unwrap().get_mut(&fid_retry) {
+                                e.1 = false;
+                            }
+                            let _ = peer_retry
+                                .tx
+                                .send(Outbound {
+                                    msg: WireMsg::RequestFullIndex {
+                                        folder_id: fid_retry,
+                                    },
+                                    compress: false,
+                                })
+                                .await;
+                        }
+                        _ = abort_rx.changed() => {}
+                    }
+                });
+            }
         }
 
         if pulled_any_for_other_peers
@@ -1929,7 +2022,9 @@ impl SyncEngine {
         let mut stored = remote.clone();
         if let Ok(meta) = fs::symlink_metadata(&target) {
             stored.mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
-            if fr.cfg.ignore_perms {
+            if stored.kind == EntryKind::Symlink {
+                stored.mode = 0o777;
+            } else if fr.cfg.ignore_perms {
                 stored.mode = if stored.kind == EntryKind::Dir { 0o755 } else { 0o644 };
             } else {
                 stored.mode = meta.mode() & 0o777;

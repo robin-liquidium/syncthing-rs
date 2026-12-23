@@ -614,7 +614,9 @@ fn scan_single_present(
     };
 
     let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
-    let mode = if folder.ignore_perms {
+    let mode = if kind == EntryKind::Symlink {
+        0o777
+    } else if folder.ignore_perms {
         if kind == EntryKind::Dir { 0o755 } else { 0o644 }
     } else {
         meta.mode() & 0o777
@@ -626,8 +628,8 @@ fn scan_single_present(
         && prev.kind == kind
         && prev.size == size
         && prev.symlink_target == symlink_target
-        && (kind == EntryKind::Dir || prev.mtime_ns == mtime_ns)
-        && (folder.ignore_perms || prev.mode == mode)
+        && (kind == EntryKind::Dir || kind == EntryKind::Symlink || prev.mtime_ns == mtime_ns)
+        && (folder.ignore_perms || kind == EntryKind::Symlink || prev.mode == mode)
     {
         return Ok(false);
     }
