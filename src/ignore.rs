@@ -386,16 +386,17 @@ fn parse_pattern_line(line: &str) -> Option<Pattern> {
 
 impl Pattern {
     fn matches(&self, path_segs: &[&str]) -> bool {
-        let owned: Vec<String>;
-        let cmp_segs: Vec<&str> = if self.case_insensitive {
-            owned = path_segs.iter().map(|s| s.to_lowercase()).collect();
-            owned.iter().map(|s| s.as_str()).collect()
-        } else {
-            path_segs.to_vec()
-        };
+        if !self.case_insensitive {
+            return self.matches_segments(path_segs);
+        }
+        let owned: Vec<String> = path_segs.iter().map(|s| s.to_lowercase()).collect();
+        let cmp_segs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        self.matches_segments(&cmp_segs)
+    }
 
+    fn matches_segments(&self, cmp_segs: &[&str]) -> bool {
         if self.anchored {
-            match_segments_prefix(&self.segments, &cmp_segs)
+            match_segments_prefix(&self.segments, cmp_segs)
         } else {
             for start in 0..cmp_segs.len() {
                 if match_segments_prefix(&self.segments, &cmp_segs[start..]) {
@@ -480,8 +481,14 @@ fn prefix_could_extend(pat: &[String], dir: &[&str]) -> bool {
 }
 
 fn glob_match_segment(pat: &str, text: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    // Most rules are plain names (`node_modules`, `.git`): compare them without allocating.
+    if !pat.contains(['*', '?', '[']) {
+        return pat == text;
+    }
+    let mut p: Vec<char> = Vec::with_capacity(pat.len());
+    p.extend(pat.chars());
+    let mut t: Vec<char> = Vec::with_capacity(text.len());
+    t.extend(text.chars());
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti: usize = 0;
@@ -642,5 +649,22 @@ mod tests {
         );
         assert!(m.can_skip_dir("archive"));
         assert_eq!(m.match_path("notes/daily.md"), IgnoreMatch::Include);
+    }
+
+    #[test]
+    fn plain_and_wildcard_segments_match() {
+        let plain = IgnoreMatcher::from_lines(&["node_modules", "(?i)Straße"]);
+        assert!(plain.match_path("a/node_modules/b.js").is_ignored());
+        assert!(!plain.match_path("a/node_modules2").is_ignored());
+        assert!(!plain.match_path("a/node_module").is_ignored());
+        assert!(plain.match_path("docs/STRAße/x").is_ignored());
+
+        let wild = IgnoreMatcher::from_lines(&["*.log", "v?", "[ab]c", "é*", "lit[eral"]);
+        for path in ["x/debug.log", "v1", "bc", "été", "lit[eral"] {
+            assert!(wild.match_path(path).is_ignored(), "{path}");
+        }
+        for path in ["x/debug.logs", "v12", "cc", "ete", "literal"] {
+            assert!(!wild.match_path(path).is_ignored(), "{path}");
+        }
     }
 }
